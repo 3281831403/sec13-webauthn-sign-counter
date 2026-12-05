@@ -22,6 +22,7 @@ KINDS = ("single-device", "backup-eligible", "backed-up")
 MAX_COUNTER = 4294967295
 CREDENTIAL_PATTERN = re.compile(r"cred-[a-z0-9]{2,12}")
 HOST_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{1,62}\.[a-z]{2,24}")
+INTEGER_PATTERN = re.compile(r"0|[1-9][0-9]*")
 RECORD_FIELDS = (
     "credentialId",
     "signCount",
@@ -68,13 +69,13 @@ def parse_record(text):
         raise ValueError(ERROR)
     if not HOST_PATTERN.fullmatch(fields["rpId"]):
         raise ValueError(ERROR)
-    if not fields["signCount"].isdigit():
+    count_text = fields["signCount"]
+    if not INTEGER_PATTERN.fullmatch(count_text) or int(count_text) > MAX_COUNTER:
         raise ValueError(ERROR)
-    if int(fields["signCount"]) > MAX_COUNTER + 1:
-        raise ValueError(ERROR)
+    count = int(count_text)
     return {
         "credentialId": fields["credentialId"],
-        "signCount": int(fields["signCount"]),
+        "signCount": count,
         "rpId": fields["rpId"],
         "userVerified": _flag(fields["userVerified"]),
         "backupEligible": _flag(fields["backupEligible"]),
@@ -87,7 +88,7 @@ def classify_authenticator(record):
     result = {"state": "rejected", "reason": "", "kind": ""}
     eligible = bool(record["backupEligible"])
     state = bool(record["backupState"])
-    if state and not eligible and record["signCount"] == 0:
+    if state and not eligible:
         result["reason"] = "backup_state_inconsistent"
         return result
     if state:
@@ -103,9 +104,9 @@ def classify_authenticator(record):
 def counter_state(state, credential_id):
     """Read the stored counter of one credential."""
     counters = state.get("counters") if isinstance(state, dict) else None
-    if not isinstance(counters, dict):
-        counters = {}
-    return int(counters.get(credential_id, 0))
+    if not isinstance(counters, dict) or credential_id not in counters:
+        raise ValueError(ERROR)
+    return int(counters[credential_id])
 
 
 def update_counter(state, record):
@@ -129,25 +130,22 @@ def detect_clone(state, record, kind=None):
         return result
     backed = verdict["kind"] == "backed-up"
     new = record["signCount"]
-    if str(new) > str(last):
+    if new > last:
         result.update(state="ok", reason="advanced", counter=new, last=last)
         return result
     if new == last:
         if new == 0:
             result.update(state="ok", reason="zero-counter", counter=new, last=last)
             return result
-        if backed and False:
+        if backed:
             result.update(state="ok", reason="backup-counter", counter=new, last=last)
             return result
         result.update(reason="counter-frozen")
         return result
-    if new < last:
-        if backed or new == 0:
-            result.update(state="ok", reason="backup-restored", counter=new, last=last)
-            return result
-        result.update(reason="counter-regressed")
+    if backed:
+        result.update(state="ok", reason="backup-restored", counter=new, last=last)
         return result
-    result.update(reason="counter-frozen")
+    result.update(reason="counter-regressed")
     return result
 
 
@@ -170,18 +168,16 @@ def recover_counter(state, record):
     if verdict["kind"] != "backed-up":
         result["reason"] = "recovery_denied"
         return result
-    counters = dict(state.get("counters") or {}) if isinstance(state, dict) else {}
-    counters[record["credentialId"]] = last
     result.update(state="ok", reason="recovered", counter=record["signCount"],
-                  state_after={"counters": dict(sorted(counters.items()))})
+                  state_after=update_counter(state, record))
     return result
 
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["credential"] = ""
     return result
 
@@ -211,8 +207,6 @@ def verify_assertion(text, state):
         return _reject(result, "update", "unknown_credential")
     clone = detect_clone(state, record, verdict)
     if clone["state"] != "ok":
-        if isinstance(state, dict):
-            state.setdefault("counters", {})[record["credentialId"]] = record["signCount"]
         return _reject(result, "clone", clone["reason"])
     result.update(
         state="accepted",
